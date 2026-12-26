@@ -1,0 +1,15 @@
+k00=v34-xxxxxxxxxxxxxxxxxxxx
+k01=v39-xxxxxxxxxxxxxxxxxxxx
+k02=v44-xxxxxxxxxxxxxxxxxxxx
+k03=v32-xxxxxxxxxxxxxxxxxxxx
+k04=v37-xxxxxxxxxxxxxxxxxxxx
+k05=v42-xxxxxxxxxxxxxxxxxxxx
+k06=v30-xxxxxxxxxxxxxxxxxxxx
+k08=v40-xxxxxxxxxxxxxxxxxxxx
+k09=v45-xxxxxxxxxxxxxxxxxxxx
+k10=v33-xxxxxxxxxxxxxxxxxxxx
+k11=v38-xxxxxxxxxxxxxxxxxxxx
+k12=v43-xxxxxxxxxxxxxxxxxxxx
+k13=v31-xxxxxxxxxxxxxxxxxxxx
+k14=v36-xxxxxxxxxxxxxxxxxxxx
+k16=v46-xxxxxxxxxxxxxxxxxxxx

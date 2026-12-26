@@ -261,7 +261,9 @@ func TestRegressionCompactionManifestIsAtomic(t *testing.T) {
 		}
 		data, _ := lsmkvengine.ReadAll(fs.MemFS, p)
 		var m lsmkvengine.ManifestState
-		_ = json.Unmarshal(data, &m)
+		if err := json.Unmarshal(data[bytes.IndexByte(data, '\n')+1:], &m); err != nil {
+			t.Fatal(err)
+		}
 		if m.NextFileID > 4 && len(m.Levels[0]) == 0 && len(m.Levels[1]) == 0 {
 			cut = true
 			fs.create = func(string) error { return errInjected }
@@ -354,7 +356,7 @@ func TestRegressionCorruptIndexDoesNotPanic(t *testing.T) {
 	_ = db.Close()
 	// Index record of the only block: keylen(2) key(1) offset(8) length(8); corrupt the length.
 	appendRaw(t, fs, "/db/000001.sst", func(d []byte) []byte {
-		idx := int(d[len(d)-48]) | int(d[len(d)-47])<<8
+		idx := int(d[len(d)-56]) | int(d[len(d)-55])<<8
 		d[idx+2+1+8+7] = 0x7f
 		return d
 	})

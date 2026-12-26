@@ -3,10 +3,17 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
 	"github.com/Trysac/u401-lsm-kv-engine"
+)
+
+// Replaced by tests.
+var (
+	fsys   lsmkvengine.FileSystem = lsmkvengine.DefaultFS
+	stdout io.Writer              = os.Stdout
 )
 
 func main() {
@@ -30,69 +37,55 @@ func run(args []string) int {
 		if len(args) < 3 {
 			return 2
 		}
-		db, err := lsmkvengine.Open(dir, lsmkvengine.Options{})
+		db, err := open(dir)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error opening db: %v\n", err)
 			return 2
 		}
 		if err := errors.Join(db.Put([]byte(args[1]), []byte(args[2])), db.Close()); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			return 1
+			return failed(err)
 		}
-		fmt.Println("OK")
-		return 0
+		return printLine("OK")
 
 	case "get":
 		if len(args) < 2 {
 			return 2
 		}
-		db, err := lsmkvengine.Open(dir, lsmkvengine.Options{})
+		db, err := openExisting(dir)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error opening db: %v\n", err)
 			return 2
 		}
-		defer db.Close()
 		val, err := db.Get([]byte(args[1]))
-		if err != nil {
+		if err := errors.Join(err, db.Close()); err != nil {
 			fmt.Fprintf(os.Stderr, "not found or error: %v\n", err)
 			return 1
 		}
-		fmt.Println(string(val))
-		return 0
+		return printLine(string(val))
 
 	case "scan":
 		if len(args) < 3 {
 			return 2
 		}
-		db, err := lsmkvengine.Open(dir, lsmkvengine.Options{})
+		db, err := openExisting(dir)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error opening db: %v\n", err)
 			return 2
 		}
-		defer db.Close()
-		it, err := db.NewIterator([]byte(args[1]), []byte(args[2]))
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			return 1
-		}
-		defer it.Close()
-		for it.Valid() {
-			fmt.Printf("%s: %s\n", string(it.Key()), string(it.Value()))
-			it.Next()
+		if err := errors.Join(scan(db, args[1], args[2]), db.Close()); err != nil {
+			return failed(err)
 		}
 		return 0
 
 	case "stats":
-		fmt.Println("stats: not implemented; use check to verify a database")
-		return 0
+		return printLine("stats: not implemented; use check to verify a database")
 
 	case "check":
 		if err := check(dir); err != nil {
 			fmt.Fprintf(os.Stderr, "integrity error: %v\n", err)
 			return 1
 		}
-		fmt.Println("integrity check: OK")
-		return 0
+		return printLine("integrity check: OK")
 
 	default:
 		printUsage()
@@ -100,13 +93,47 @@ func run(args []string) int {
 	}
 }
 
-// check opens an existing database, which replays its log, and reads every block of every table.
-// Opening repairs what a crash leaves behind: a torn log tail and unreferenced tables.
-func check(dir string) error {
-	if _, err := lsmkvengine.DefaultFS.Stat(filepath.Join(dir, "MANIFEST")); err != nil {
+func failed(err error) int {
+	fmt.Fprintf(os.Stderr, "error: %v\n", err)
+	return 1
+}
+
+func printLine(s string) int {
+	if _, err := fmt.Fprintln(stdout, s); err != nil {
+		return failed(err)
+	}
+	return 0
+}
+
+func open(dir string) (*lsmkvengine.DB, error) {
+	return lsmkvengine.Open(dir, lsmkvengine.Options{FSRef: fsys})
+}
+
+// openExisting opens a database for a command that only reads: a mistyped path must not create one.
+func openExisting(dir string) (*lsmkvengine.DB, error) {
+	if _, err := fsys.Stat(filepath.Join(dir, "MANIFEST")); err != nil {
+		return nil, err
+	}
+	return open(dir)
+}
+
+func scan(db *lsmkvengine.DB, lo, hi string) error {
+	it, err := db.NewIterator([]byte(lo), []byte(hi))
+	if err != nil {
 		return err
 	}
-	db, err := lsmkvengine.Open(dir, lsmkvengine.Options{})
+	for ; it.Valid(); it.Next() {
+		if _, err := fmt.Fprintf(stdout, "%s: %s\n", it.Key(), it.Value()); err != nil {
+			return errors.Join(err, it.Close())
+		}
+	}
+	return it.Close()
+}
+
+// check opens an existing database, which replays its log, and reads every block of every table.
+// Opening also repairs what a crash leaves behind: a torn log tail and unreferenced tables.
+func check(dir string) error {
+	db, err := openExisting(dir)
 	if err != nil {
 		return err
 	}

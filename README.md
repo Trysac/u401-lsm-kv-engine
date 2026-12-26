@@ -37,7 +37,7 @@ func main() {
 ## Limits and Options
 
 - **Limits**: keys up to 65535 bytes, values up to 4 MiB, 64 MiB of encoded operations per batch. Exceeding these returns `key_too_large`, `val_too_large` or `batch_too_large`.
-- **Memtable**: default 4 MiB before flushing to L0. Flushes and compaction run inside the write that triggers them.
+- **Memtable**: default 4 MiB before flushing to L0. A flush also starts once the log reaches four times `MemtableBytes`, so overwriting the same keys does not grow it without bound. Flushes and compaction run inside the write that triggers them.
 - **One opener**: `Open` returns `locked` while another `DB`, in this or another process, has the directory open. The lock is released if the process dies.
 
 ## Durability
@@ -51,10 +51,18 @@ func main() {
 Under every policy recovery yields the writes in order up to some point, never with holes, and a batch is never split.
 
 - A write that returns a `write_failed` error has an **unknown outcome**: after reopening it is present whole or not at all. From then on the `DB` refuses every write with that error until it is closed and reopened; reads keep working.
-- `Open` rewrites the log, dropping the incomplete record an interrupted write leaves at its end, and removes `.sst` files that the manifest does not reference. Damage anywhere else returns `corrupt_wal`, `corrupt_manifest` or `corrupt_sstable`.
+- `Open` rewrites the log, dropping the incomplete record an interrupted write leaves at its end. Damage detected elsewhere returns `corrupt_wal`, `corrupt_manifest` or `corrupt_sstable`. `MANIFEST`, log records and table footers, data blocks, indexes and Bloom filters are checksummed.
+- `Open` removes `.sst` files that the manifest does not reference: they are what a crash leaves behind. In a database written by an earlier version they may hold the only copy of some data, so they are renamed to `*.sst.orphan` and kept; nothing reads them, and you can delete them once you have verified your data.
 - **Windows**: directories cannot be synced, so the durability of just-created or renamed files across a power cut relies on NTFS and has not been tested with real power cuts.
 - A custom `Options.FSRef` gets directory syncs only if it implements `DirSyncer`, and locking only if it implements `Locker`.
-- Upgrading is transparent: logs written by earlier versions are read. Logs written by this version cannot be read by earlier ones ([ADR-0003](docs/decisions/0003-batch-records-fail-stop-and-atomic-manifest.md)).
+- Upgrading needs no action: logs, tables and manifests written by earlier versions are read, and are rewritten in the new formats as the database writes. There is no downgrade: earlier versions cannot read what this one writes ([ADR-0003](docs/decisions/0003-batch-records-fail-stop-and-atomic-manifest.md), [ADR-0004](docs/decisions/0004-checksummed-manifest-and-tables.md)).
+
+### What is not detected
+
+- **A truncated log.** A `CURRENT.wal` cut short, or zeroed from the start of a record to its end, by a tool or a damaged filesystem, looks like an interrupted write or a shorter log: the writes past that point are lost without an error, and `lsmctl check` passes. A missing `CURRENT.wal` is reported; to open anyway and accept the loss, create it empty.
+- **A last record followed only by zeros inside it** (valid header, body not written) is reported as `corrupt_wal` and the database does not open, although an interrupted write can leave it.
+- **Earlier formats** have no checksum on the manifest, table indexes or Bloom filters. Their structure is validated, but damage that keeps it valid is not noticed until the file is rewritten.
+- **A deleted `LOCK` file** lets a second process open the directory while the first still has it. Do not remove it.
 
 ## Dependencies
 

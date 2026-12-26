@@ -21,6 +21,13 @@ const (
 	DefaultMemtable = 4 * 1024 * 1024 // 4 MiB
 )
 
+// walFlushFactor bounds the log: overwriting and deleting the same keys does not grow the
+// memtable, so it is also flushed once the log reaches this many times MemtableBytes.
+const walFlushFactor = 4
+
+// orphanSuffix is appended to a table set aside instead of removed.
+const orphanSuffix = ".orphan"
+
 // SyncPolicy controls fsync durability on writes. Under every policy a Batch is recovered whole or
 // not at all, and recovery yields the writes in order up to some point, never with holes.
 type SyncPolicy int
@@ -38,7 +45,7 @@ const (
 
 // Options configures the DB.
 type Options struct {
-	MemtableBytes   int
+	MemtableBytes   int // a flush starts at this size, or when the log reaches four times it
 	SyncMode        SyncPolicy
 	SyncEveryNCount int
 	BloomBitsPerKey int
@@ -56,6 +63,7 @@ type DB struct {
 	mem        *MemTable
 	imm        *MemTable
 	wal        *WALWriter
+	walBytes   int64 // length of the log
 	l0Tables   []*SSTableReader
 	l1Tables   []*SSTableReader
 	tableFiles map[uint64]*SSTableReader
@@ -67,7 +75,8 @@ type DB struct {
 
 // Open initializes or loads an LSM DB at dir. It returns ErrLocked while another DB, in this or
 // another process, has dir open. It discards the incomplete record an interrupted write leaves at
-// the end of the log, and removes tables that no manifest references.
+// the end of the log, and removes tables that no manifest references. In a database written by an
+// earlier version such tables may hold data, so they are renamed to *.sst.orphan and kept.
 func Open(dir string, opts Options) (*DB, error) {
 	if opts.MemtableBytes <= 0 {
 		opts.MemtableBytes = DefaultMemtable
@@ -147,8 +156,10 @@ func (db *DB) load() error {
 	if err := db.recoverWAL(); err != nil {
 		return err
 	}
-	db.removeOrphans()
-	return nil
+	if err := db.sweepUnreferenced(); err != nil {
+		return err
+	}
+	return db.manifest.markWAL()
 }
 
 func (db *DB) path(name string) string {
@@ -183,7 +194,12 @@ func (db *DB) syncAncestors() error {
 func (db *DB) recoverWAL() error {
 	walPath := db.path("CURRENT.wal")
 	data, err := ReadAll(db.fs, walPath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if db.manifest.walCreated() {
+			return newLSMError("corrupt_wal", "the write-ahead log is missing", nil)
+		}
+	case err != nil:
 		return newLSMError("corrupt_wal", "unable to read wal", err)
 	}
 	entries, valid, err := parseWAL(data)
@@ -209,17 +225,23 @@ func (db *DB) recoverWAL() error {
 		return err
 	}
 	db.wal = NewWALWriter(f)
+	db.walBytes = int64(valid)
 	return nil
 }
 
-// removeOrphans deletes what a crash or an interrupted compaction left behind. It is best effort:
-// a file that stays is removed by a later Open.
-func (db *DB) removeOrphans() {
+// sweepUnreferenced deals with the files the manifest does not name, once everything it does name
+// has been opened. Under a manifest of the current format they are what a crash or an interrupted
+// compaction left behind, and are removed so they cannot pile up (best effort: a later Open
+// retries). An earlier version could leave the only copy of some data in them, so under its
+// manifest they are renamed aside and kept, as is a table whose ID was never handed out. That
+// rename is made durable before anything rewrites the manifest.
+func (db *DB) sweepUnreferenced() error {
 	entries, err := db.fs.ReadDir(db.dir)
 	if err != nil {
-		return
+		return err
 	}
-	next := db.manifest.nextFileID()
+	legacy, next := db.manifest.isLegacy(), db.manifest.nextFileID()
+	moved := false
 	for _, e := range entries {
 		name := e.Name()
 		if name == "MANIFEST.tmp" {
@@ -227,13 +249,25 @@ func (db *DB) removeOrphans() {
 			continue
 		}
 		id, err := strconv.ParseUint(strings.TrimSuffix(name, ".sst"), 10, 64)
-		if err != nil || name != fmt.Sprintf("%06d.sst", id) || id >= next {
+		if err != nil || name != fmt.Sprintf("%06d.sst", id) {
 			continue
 		}
-		if _, used := db.tableFiles[id]; !used {
-			_ = db.fs.Remove(db.tablePath(id))
+		if _, used := db.tableFiles[id]; used {
+			continue
 		}
+		if !legacy && id < next {
+			_ = db.fs.Remove(db.tablePath(id))
+			continue
+		}
+		if err := db.fs.Rename(db.tablePath(id), db.tablePath(id)+orphanSuffix); err != nil {
+			return err
+		}
+		moved = true
 	}
+	if !moved {
+		return nil
+	}
+	return syncDir(db.fs, db.dir)
 }
 
 func (db *DB) openTable(id uint64) (*SSTableReader, error) {
@@ -319,13 +353,14 @@ func (db *DB) commit(ops []BatchOperation) error {
 	if err := db.wal.write(record); err != nil {
 		return db.fail(err)
 	}
+	db.walBytes += int64(len(record))
 	if err := db.applySyncPolicy(); err != nil {
 		return db.fail(err)
 	}
 	for _, op := range ops {
 		db.apply(op.Type, op.Key, op.Value)
 	}
-	if db.mem.Size() >= db.opts.MemtableBytes {
+	if db.mem.Size() >= db.opts.MemtableBytes || db.walBytes/walFlushFactor >= int64(db.opts.MemtableBytes) {
 		if err := db.freezeAndFlush(); err != nil {
 			return db.fail(err)
 		}
@@ -554,6 +589,7 @@ func (db *DB) resetWAL() error {
 		return err
 	}
 	db.wal = NewWALWriter(f)
+	db.walBytes = 0
 	return nil
 }
 

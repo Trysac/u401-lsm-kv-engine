@@ -10,15 +10,20 @@ import (
 	"sync/atomic"
 )
 
-// SSTable format constants:
-// Footer is 48 bytes:
+// SSTable format constants. The footer is 56 bytes:
 // [8 bytes index_offset] [8 bytes index_len]
 // [8 bytes meta_offset]  [8 bytes meta_len] (Bloom filter)
-// [8 bytes entries_count][4 bytes crc32c] [4 bytes magic: 0x4C534D31]
+// [8 bytes entries_count][4 bytes index crc32c] [4 bytes Bloom filter crc32c]
+// [4 bytes crc32c of the 48 bytes above] [4 bytes magic: 0x4C534D32]
+//
+// Tables of earlier versions (magic 0x4C534D31) have a 48 byte footer without the two block
+// checksums: [40 bytes as above] [4 bytes crc32c of them] [4 bytes magic]. They are still read.
 const (
-	sstableMagic     uint32 = 0x4C534D31
-	footerSize       int    = 48
-	defaultBlockSize int    = 4096
+	sstableMagic       uint32 = 0x4C534D32
+	sstableMagicLegacy uint32 = 0x4C534D31
+	footerSize         int    = 56
+	footerSizeLegacy   int    = 48
+	defaultBlockSize   int    = 4096
 )
 
 // SSTableWriter writes entries sequentially into an immutable SSTable file.
@@ -45,6 +50,15 @@ func NewSSTableWriter(w io.Writer, bitsPerKey int) *SSTableWriter {
 		blockSize:  defaultBlockSize,
 		bitsPerKey: bitsPerKey,
 	}
+}
+
+// write passes p to the file; a write that drops bytes without an error is one too.
+func (sw *SSTableWriter) write(p []byte) error {
+	n, err := sw.w.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	return err
 }
 
 // Add writes a key/value/deleted entry to the SSTable. Entries must be added in ascending order.
@@ -102,10 +116,10 @@ func (sw *SSTableWriter) flushDataBlock() error {
 	crcBuf := make([]byte, 4)
 	binary.LittleEndian.PutUint32(crcBuf, crc)
 
-	if _, err := sw.w.Write(blockBytes); err != nil {
+	if err := sw.write(blockBytes); err != nil {
 		return err
 	}
-	if _, err := sw.w.Write(crcBuf); err != nil {
+	if err := sw.write(crcBuf); err != nil {
 		return err
 	}
 	sw.offset += blockLen + 4
@@ -136,7 +150,7 @@ func (sw *SSTableWriter) Finish() error {
 	indexOffset := sw.offset
 	indexBytes := sw.indexBlock.Bytes()
 	indexLen := int64(len(indexBytes))
-	if _, err := sw.w.Write(indexBytes); err != nil {
+	if err := sw.write(indexBytes); err != nil {
 		return err
 	}
 	sw.offset += indexLen
@@ -146,7 +160,7 @@ func (sw *SSTableWriter) Finish() error {
 	bf := NewBloomFilter(sw.keys, sw.bitsPerKey)
 	metaBytes := bf.Encode()
 	metaLen := int64(len(metaBytes))
-	if _, err := sw.w.Write(metaBytes); err != nil {
+	if err := sw.write(metaBytes); err != nil {
 		return err
 	}
 	sw.offset += metaLen
@@ -162,12 +176,12 @@ func (sw *SSTableWriter) Finish() error {
 	binary.LittleEndian.PutUint64(footer[16:24], uint64(metaOffset))
 	binary.LittleEndian.PutUint64(footer[24:32], uint64(metaLen))
 	binary.LittleEndian.PutUint64(footer[32:40], uint64(sw.entries))
-	binary.LittleEndian.PutUint32(footer[44:48], sstableMagic)
+	binary.LittleEndian.PutUint32(footer[40:44], crc32.Checksum(indexBytes, crc32Table))
+	binary.LittleEndian.PutUint32(footer[44:48], crc32.Checksum(metaBytes, crc32Table))
+	binary.LittleEndian.PutUint32(footer[48:52], crc32.Checksum(footer[0:48], crc32Table))
+	binary.LittleEndian.PutUint32(footer[52:56], sstableMagic)
 
-	crc := crc32.Checksum(footer[0:40], crc32Table)
-	binary.LittleEndian.PutUint32(footer[40:44], crc)
-
-	if _, err := sw.w.Write(footer); err != nil {
+	if err := sw.write(footer); err != nil {
 		return err
 	}
 	sw.offset += int64(footerSize)
@@ -200,23 +214,9 @@ func OpenSSTableReader(f File) (*SSTableReader, error) {
 		return nil, newLSMError("corrupt_sstable", "failed to stat sstable", err)
 	}
 	sz := stat.Size()
-	if sz < int64(footerSize) {
-		return nil, newLSMError("corrupt_sstable", "sstable file smaller than footer", nil)
-	}
-
-	footer := make([]byte, footerSize)
-	if _, err := f.ReadAt(footer, sz-int64(footerSize)); err != nil {
-		return nil, newLSMError("corrupt_sstable", "failed to read sstable footer", err)
-	}
-
-	magic := binary.LittleEndian.Uint32(footer[44:48])
-	if magic != sstableMagic {
-		return nil, newLSMError("corrupt_sstable", "invalid sstable magic", nil)
-	}
-
-	crcExpected := binary.LittleEndian.Uint32(footer[40:44])
-	if crc32.Checksum(footer[0:40], crc32Table) != crcExpected {
-		return nil, newLSMError("corrupt_sstable", "footer crc checksum mismatch", nil)
+	footer, checksummed, err := readFooter(f, sz)
+	if err != nil {
+		return nil, err
 	}
 
 	uIdxOffset := binary.LittleEndian.Uint64(footer[0:8])
@@ -235,7 +235,7 @@ func OpenSSTableReader(f File) (*SSTableReader, error) {
 	metaLen := int64(uMetaLen)
 	entries := int64(uEntries)
 
-	body := sz - int64(footerSize)
+	body := sz - int64(len(footer))
 	if idxOffset > body || idxLen > body-idxOffset {
 		return nil, newLSMError("corrupt_sstable", "invalid index block bounds", nil)
 	}
@@ -248,12 +248,15 @@ func OpenSSTableReader(f File) (*SSTableReader, error) {
 	if _, err := f.ReadAt(idxBytes, idxOffset); err != nil {
 		return nil, newLSMError("corrupt_sstable", "failed to read index block", err)
 	}
+	if checksummed && crc32.Checksum(idxBytes, crc32Table) != binary.LittleEndian.Uint32(footer[40:44]) {
+		return nil, newLSMError("corrupt_sstable", "index checksum mismatch", nil)
+	}
 	index, err := parseIndex(idxBytes)
 	if err != nil {
 		return nil, err
 	}
 
-	// The index carries no checksum of its own: a block must end before the index starts.
+	// A block must end before the index starts; in legacy tables no checksum guards the index.
 	for _, ie := range index {
 		if ie.Offset > idxOffset-4 || ie.Length > idxOffset-4-ie.Offset {
 			return nil, newLSMError("corrupt_sstable", "invalid data block bounds", nil)
@@ -264,6 +267,9 @@ func OpenSSTableReader(f File) (*SSTableReader, error) {
 	metaBytes := make([]byte, metaLen)
 	if _, err := f.ReadAt(metaBytes, metaOffset); err != nil {
 		return nil, newLSMError("corrupt_sstable", "failed to read bloom filter", err)
+	}
+	if checksummed && crc32.Checksum(metaBytes, crc32Table) != binary.LittleEndian.Uint32(footer[44:48]) {
+		return nil, newLSMError("corrupt_sstable", "bloom filter checksum mismatch", nil)
 	}
 	bf, err := DecodeBloomFilter(metaBytes)
 	if err != nil {
@@ -279,6 +285,37 @@ func OpenSSTableReader(f File) (*SSTableReader, error) {
 	}
 	r.refCount.Store(1)
 	return r, nil
+}
+
+// readFooter returns the verified footer of a table of either format; checksummed reports the one
+// that carries checksums of the index and the Bloom filter.
+func readFooter(f File, sz int64) (footer []byte, checksummed bool, err error) {
+	if sz < int64(footerSizeLegacy) {
+		return nil, false, newLSMError("corrupt_sstable", "sstable file smaller than footer", nil)
+	}
+	magic := make([]byte, 4)
+	if _, err := f.ReadAt(magic, sz-4); err != nil {
+		return nil, false, newLSMError("corrupt_sstable", "failed to read sstable footer", err)
+	}
+	size, crcAt := footerSizeLegacy, 40
+	switch binary.LittleEndian.Uint32(magic) {
+	case sstableMagicLegacy:
+	case sstableMagic:
+		size, crcAt, checksummed = footerSize, 48, true
+	default:
+		return nil, false, newLSMError("corrupt_sstable", "invalid sstable magic", nil)
+	}
+	if sz < int64(size) {
+		return nil, false, newLSMError("corrupt_sstable", "sstable file smaller than footer", nil)
+	}
+	footer = make([]byte, size)
+	if _, err := f.ReadAt(footer, sz-int64(size)); err != nil {
+		return nil, false, newLSMError("corrupt_sstable", "failed to read sstable footer", err)
+	}
+	if crc32.Checksum(footer[:crcAt], crc32Table) != binary.LittleEndian.Uint32(footer[crcAt:]) {
+		return nil, false, newLSMError("corrupt_sstable", "footer crc checksum mismatch", nil)
+	}
+	return footer, checksummed, nil
 }
 
 func parseIndex(data []byte) ([]IndexEntry, error) {
