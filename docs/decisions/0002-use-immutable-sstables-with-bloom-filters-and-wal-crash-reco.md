@@ -12,4 +12,6 @@ Implement an LSM architecture combining a CRC32C-guarded write-ahead log, skipli
 
 ## Consequences
 
-Provides zero-dependency embedded persistence with deterministic snapshot reads and verified durability against simulated power failures.
+Provides embedded persistence without cgo, with deterministic snapshot reads. The library package uses only the standard library; the module is not dependency-free (see the README).
+
+The durability this record originally claimed did not hold; see [ADR-0003](0003-batch-records-fail-stop-and-atomic-manifest.md).

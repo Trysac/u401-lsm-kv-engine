@@ -1,7 +1,7 @@
 # lsm-kv-engine
 
-> Pure Go embedded log-structured merge-tree key-value engine with write-ahead log, memtable, SSTables, Bloom filters, and crash recovery. Go module `github.com/Trysac/u401-lsm-kv-engine`, package `lsmkvengine`, MIT licensed,
-> Go >= 1.23, standard library only.
+> Embedded log-structured merge-tree key-value engine with write-ahead log, memtable, SSTables, Bloom filters, and crash recovery. Go module `github.com/Trysac/u401-lsm-kv-engine`, package `lsmkvengine`, MIT licensed,
+> Go >= 1.23, no cgo; the library package imports only the standard library (the module also requires two small modules for metrics and tests).
 
 ## Docs
 

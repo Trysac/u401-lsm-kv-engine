@@ -1,12 +1,12 @@
 # Project Record
 
 ## Objective
-Provide a zero-dependency, crash-resilient LSM-tree storage engine with deterministic snapshot isolation and verifiable durability.
+Provide a crash-resilient LSM-tree storage engine, without cgo, with snapshot iterators and verifiable durability. The library package uses only the standard library; the module also requires `u135-exporter-kit` (metrics) and `u194-golden-files` (tests).
 
 ## Scope
-- Core: Skiplist memtable, WAL with CRC32C, immutable SSTable reader/writer with block restarts & Bloom filters, level compaction (L0 to L1), manifest version tracking, crash recovery with truncated tail tolerance, snapshot iterators.
-- CLI: `lsmctl` utility supporting `get`, `put`, `scan`, `stats`, and `check`.
-- Metrics: Prometheus exports via `internal/metrics` (using `u135-exporter-kit`).
+- Core: Skiplist memtable, WAL with CRC32C, immutable SSTable reader/writer with checksummed blocks & Bloom filters, level compaction (L0 to L1), manifest version tracking, crash recovery with truncated tail tolerance, snapshot iterators.
+- CLI: `lsmctl` utility supporting `get`, `put`, `scan`, `stats` (not implemented), and `check`.
+- Metrics: Prometheus exports via `internal/metrics` (using `u135-exporter-kit`); not yet wired to the engine or `lsmctl`.
 
 ## Out of Scope
 - Multi-key distributed transactions.
