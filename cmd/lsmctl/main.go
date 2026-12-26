@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/Trysac/u401-lsm-kv-engine"
 )
@@ -33,8 +35,7 @@ func run(args []string) int {
 			fmt.Fprintf(os.Stderr, "error opening db: %v\n", err)
 			return 2
 		}
-		defer db.Close()
-		if err := db.Put([]byte(args[1]), []byte(args[2])); err != nil {
+		if err := errors.Join(db.Put([]byte(args[1]), []byte(args[2])), db.Close()); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
@@ -82,16 +83,14 @@ func run(args []string) int {
 		return 0
 
 	case "stats":
-		fmt.Println("LSM status: healthy")
+		fmt.Println("stats: not implemented; use check to verify a database")
 		return 0
 
 	case "check":
-		db, err := lsmkvengine.Open(dir, lsmkvengine.Options{})
-		if err != nil {
+		if err := check(dir); err != nil {
 			fmt.Fprintf(os.Stderr, "integrity error: %v\n", err)
 			return 1
 		}
-		_ = db.Close()
 		fmt.Println("integrity check: OK")
 		return 0
 
@@ -99,6 +98,23 @@ func run(args []string) int {
 		printUsage()
 		return 2
 	}
+}
+
+// check opens an existing database, which replays its log, and reads every block of every table.
+// Opening repairs what a crash leaves behind: a torn log tail and unreferenced tables.
+func check(dir string) error {
+	if _, err := lsmkvengine.DefaultFS.Stat(filepath.Join(dir, "MANIFEST")); err != nil {
+		return err
+	}
+	db, err := lsmkvengine.Open(dir, lsmkvengine.Options{})
+	if err != nil {
+		return err
+	}
+	it, err := db.NewIterator(nil, nil)
+	if err == nil {
+		err = it.Close()
+	}
+	return errors.Join(err, db.Close())
 }
 
 func printUsage() {
