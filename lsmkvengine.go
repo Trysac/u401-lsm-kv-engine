@@ -3,24 +3,36 @@ package lsmkvengine
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 // Size limit defaults.
 const (
-	MaxKeyBytes     = 64 * 1024       // 64 KiB
+	MaxKeyBytes     = 1<<16 - 1       // 65535, the largest length the file formats hold
 	MaxValueBytes   = 4 * 1024 * 1024 // 4 MiB
+	MaxBatchBytes   = 64 << 20        // 64 MiB of encoded operations in one Write
 	DefaultMemtable = 4 * 1024 * 1024 // 4 MiB
 )
 
-// SyncPolicy controls fsync durability on writes.
+// SyncPolicy controls fsync durability on writes. Under every policy a Batch is recovered whole or
+// not at all, and recovery yields the writes in order up to some point, never with holes.
 type SyncPolicy int
 
 const (
+	// SyncAlways fsyncs before a write returns: a write that returned nil survives a power cut.
 	SyncAlways SyncPolicy = iota
+	// SyncEveryN fsyncs on every SyncEveryNCount-th write: a power cut may lose the writes made
+	// after the last one, fewer than SyncEveryNCount.
 	SyncEveryN
+	// SyncNever fsyncs only when a memtable is flushed, and on Open and Close: a power cut may lose
+	// any write since then. A crash of the process alone loses nothing.
 	SyncNever
 )
 
@@ -34,7 +46,7 @@ type Options struct {
 	FSRef           FileSystem
 }
 
-// DB is the pure-Go LSM engine.
+// DB is the LSM engine.
 type DB struct {
 	mu         sync.RWMutex
 	dir        string
@@ -44,17 +56,18 @@ type DB struct {
 	mem        *MemTable
 	imm        *MemTable
 	wal        *WALWriter
-	walFile    File
 	l0Tables   []*SSTableReader
 	l1Tables   []*SSTableReader
 	tableFiles map[uint64]*SSTableReader
 	writeOps   atomic.Int64
 	closed     atomic.Bool
-	lockFile   File
-	flushMu    sync.Mutex
+	lock       io.Closer
+	failed     error // first storage failure; every later write returns it
 }
 
-// Open initializes or loads an LSM DB at dir.
+// Open initializes or loads an LSM DB at dir. It returns ErrLocked while another DB, in this or
+// another process, has dir open. It discards the incomplete record an interrupted write leaves at
+// the end of the log, and removes tables that no manifest references.
 func Open(dir string, opts Options) (*DB, error) {
 	if opts.MemtableBytes <= 0 {
 		opts.MemtableBytes = DefaultMemtable
@@ -69,91 +82,162 @@ func Open(dir string, opts Options) (*DB, error) {
 		opts.SyncEveryNCount = 100
 	}
 
-	fs := opts.FSRef
-	if err := fs.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
-
-	// Single-process directory lockfile
-	lockPath := fmt.Sprintf("%s/LOCK", dir)
-	lockFile, err := fs.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o666)
-	if err != nil {
-		return nil, err
-	}
-
-	manifest, err := OpenManifest(fs, dir)
-	if err != nil {
-		_ = lockFile.Close()
-		return nil, err
-	}
-
 	db := &DB{
 		dir:        dir,
 		opts:       opts,
-		fs:         fs,
-		manifest:   manifest,
+		fs:         opts.FSRef,
 		mem:        NewMemTable(),
 		tableFiles: make(map[uint64]*SSTableReader),
-		lockFile:   lockFile,
 	}
+	if err := db.fs.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	if l, ok := db.fs.(Locker); ok {
+		lock, err := l.Lock(db.path("LOCK"))
+		if err != nil {
+			return nil, err
+		}
+		db.lock = lock
+	}
+	if err := db.load(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func (db *DB) load() error {
+	// A database without a manifest is new: make the directory itself durable first.
+	switch _, err := db.fs.Stat(db.path("MANIFEST")); {
+	case errors.Is(err, os.ErrNotExist):
+		if err := db.syncAncestors(); err != nil {
+			return err
+		}
+	case err != nil:
+		return err
+	}
+	// A previous process may have died between a rename and its directory sync.
+	if err := syncDir(db.fs, db.dir); err != nil {
+		return err
+	}
+
+	manifest, err := OpenManifest(db.fs, db.dir)
+	if err != nil {
+		return err
+	}
+	db.manifest = manifest
 
 	// Load SSTables recorded in Manifest
 	levels := manifest.GetLevels()
 	for _, id := range levels[0] {
 		r, err := db.openTable(id)
 		if err != nil {
-			_ = db.Close()
-			return nil, err
+			return err
 		}
 		db.l0Tables = append(db.l0Tables, r)
 	}
 	for _, id := range levels[1] {
 		r, err := db.openTable(id)
 		if err != nil {
-			_ = db.Close()
-			return nil, err
+			return err
 		}
 		db.l1Tables = append(db.l1Tables, r)
 	}
 
-	// Recover active WAL if present
-	walPath := fmt.Sprintf("%s/CURRENT.wal", dir)
-	walRead, err := fs.OpenFile(walPath, os.O_RDONLY, 0)
-	if err == nil {
-		entries, werr := ReadWALEntries(walRead)
-		_ = walRead.Close()
-		if werr != nil {
-			_ = db.Close()
-			return nil, werr
-		}
-		for _, e := range entries {
-			if e.Type == recordPut {
-				db.mem.Put(e.Key, e.Value)
-			} else if e.Type == recordDelete {
-				db.mem.Delete(e.Key)
-			}
+	if err := db.recoverWAL(); err != nil {
+		return err
+	}
+	db.removeOrphans()
+	return nil
+}
+
+func (db *DB) path(name string) string {
+	return db.dir + "/" + name
+}
+
+func (db *DB) tablePath(id uint64) string {
+	return db.path(fmt.Sprintf("%06d.sst", id))
+}
+
+// syncAncestors syncs every directory above the database, any of which may just have been
+// created. Above the parent, errors that no retry would change (no permission, or a filesystem that
+// cannot sync directories) are ignored.
+func (db *DB) syncAncestors() error {
+	p := filepath.Dir(filepath.Clean(db.dir))
+	if err := syncDir(db.fs, p); err != nil {
+		return err
+	}
+	for filepath.Dir(p) != p {
+		p = filepath.Dir(p)
+		if err := syncDir(db.fs, p); err != nil && !errors.Is(err, os.ErrPermission) && !errors.Is(err, errors.ErrUnsupported) &&
+			!errors.Is(err, syscall.EINVAL) {
+			return err
 		}
 	}
+	return nil
+}
 
-	// Open WAL for append writes
-	walFile, err := fs.OpenFile(walPath, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o666)
+// recoverWAL replays the log and rewrites its valid prefix into a new file. That drops a torn
+// tail before anything is appended after it, and puts on stable storage again whatever was read
+// from the page cache, which a failed fsync may have left only there.
+func (db *DB) recoverWAL() error {
+	walPath := db.path("CURRENT.wal")
+	data, err := ReadAll(db.fs, walPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return newLSMError("corrupt_wal", "unable to read wal", err)
+	}
+	entries, valid, err := parseWAL(data)
 	if err != nil {
-		_ = db.Close()
-		return nil, err
+		return err
 	}
-	db.walFile = walFile
-	db.wal = NewWALWriter(walFile)
+	for _, e := range entries {
+		db.apply(e.Type, e.Key, e.Value)
+	}
 
-	return db, nil
+	tmpPath := walPath + ".tmp"
+	if err := writeFileSync(db.fs, tmpPath, data[:valid]); err != nil {
+		return err
+	}
+	if err := db.fs.Rename(tmpPath, walPath); err != nil {
+		return err
+	}
+	if err := syncDir(db.fs, db.dir); err != nil {
+		return err
+	}
+	f, err := db.fs.OpenFile(walPath, os.O_RDWR|os.O_APPEND, 0o666)
+	if err != nil {
+		return err
+	}
+	db.wal = NewWALWriter(f)
+	return nil
+}
+
+// removeOrphans deletes what a crash or an interrupted compaction left behind. It is best effort:
+// a file that stays is removed by a later Open.
+func (db *DB) removeOrphans() {
+	entries, err := db.fs.ReadDir(db.dir)
+	if err != nil {
+		return
+	}
+	next := db.manifest.nextFileID()
+	for _, e := range entries {
+		name := e.Name()
+		if name == "MANIFEST.tmp" {
+			_ = db.fs.Remove(db.path(name))
+			continue
+		}
+		id, err := strconv.ParseUint(strings.TrimSuffix(name, ".sst"), 10, 64)
+		if err != nil || name != fmt.Sprintf("%06d.sst", id) || id >= next {
+			continue
+		}
+		if _, used := db.tableFiles[id]; !used {
+			_ = db.fs.Remove(db.tablePath(id))
+		}
+	}
 }
 
 func (db *DB) openTable(id uint64) (*SSTableReader, error) {
-	if r, exists := db.tableFiles[id]; exists {
-		r.IncRef()
-		return r, nil
-	}
-	path := fmt.Sprintf("%s/%06d.sst", db.dir, id)
-	f, err := db.fs.OpenFile(path, os.O_RDONLY, 0)
+	f, err := db.fs.OpenFile(db.tablePath(id), os.O_RDONLY, 0)
 	if err != nil {
 		return nil, newLSMError("corrupt_sstable", "failed to open sstable file", err)
 	}
@@ -176,7 +260,8 @@ func (db *DB) validateBounds(k, v []byte) error {
 	return nil
 }
 
-// Put writes a key-value pair.
+// Put writes a key-value pair. An error other than a size limit or ErrClosed means the outcome is
+// unknown and wraps ErrWriteFailed.
 func (db *DB) Put(key, value []byte) error {
 	if db.closed.Load() {
 		return ErrClosed
@@ -184,25 +269,10 @@ func (db *DB) Put(key, value []byte) error {
 	if err := db.validateBounds(key, value); err != nil {
 		return err
 	}
-
-	db.mu.Lock()
-	defer db.mu.Unlock()
-
-	if err := db.wal.Append(recordPut, key, value); err != nil {
-		return err
-	}
-	db.applySyncPolicy()
-	db.mem.Put(key, value)
-
-	if db.mem.Size() >= db.opts.MemtableBytes {
-		if err := db.freezeAndFlush(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return db.commit([]BatchOperation{{Type: recordPut, Key: key, Value: value}})
 }
 
-// Delete marks a key as deleted.
+// Delete marks a key as deleted. Errors are as for Put.
 func (db *DB) Delete(key []byte) error {
 	if db.closed.Load() {
 		return ErrClosed
@@ -210,25 +280,11 @@ func (db *DB) Delete(key []byte) error {
 	if err := db.validateBounds(key, nil); err != nil {
 		return err
 	}
-
-	db.mu.Lock()
-	defer db.mu.Unlock()
-
-	if err := db.wal.Append(recordDelete, key, nil); err != nil {
-		return err
-	}
-	db.applySyncPolicy()
-	db.mem.Delete(key)
-
-	if db.mem.Size() >= db.opts.MemtableBytes {
-		if err := db.freezeAndFlush(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return db.commit([]BatchOperation{{Type: recordDelete, Key: key}})
 }
 
-// Write applies an atomic batch of operations.
+// Write applies an atomic batch of operations: readers and crash recovery see all of them or none.
+// Errors are as for Put.
 func (db *DB) Write(b *Batch) error {
 	if db.closed.Load() {
 		return ErrClosed
@@ -241,42 +297,69 @@ func (db *DB) Write(b *Batch) error {
 			return err
 		}
 	}
+	return db.commit(b.ops)
+}
+
+// commit logs the operations as one record, syncs as configured and only then applies them.
+func (db *DB) commit(ops []BatchOperation) error {
+	record, err := encodeBatch(ops)
+	if err != nil {
+		return err
+	}
 
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	for _, op := range b.ops {
-		if err := db.wal.Append(op.Type, op.Key, op.Value); err != nil {
-			return err
-		}
-		if op.Type == recordPut {
-			db.mem.Put(op.Key, op.Value)
-		} else if op.Type == recordDelete {
-			db.mem.Delete(op.Key)
-		}
+	if db.closed.Load() {
+		return ErrClosed
 	}
-	db.applySyncPolicy()
-
+	if db.failed != nil {
+		return db.failed
+	}
+	if err := db.wal.write(record); err != nil {
+		return db.fail(err)
+	}
+	if err := db.applySyncPolicy(); err != nil {
+		return db.fail(err)
+	}
+	for _, op := range ops {
+		db.apply(op.Type, op.Key, op.Value)
+	}
 	if db.mem.Size() >= db.opts.MemtableBytes {
 		if err := db.freezeAndFlush(); err != nil {
-			return err
+			return db.fail(err)
 		}
 	}
 	return nil
 }
 
-func (db *DB) applySyncPolicy() {
+// fail stops all further writes. Retrying is not safe: after a failed fsync the kernel may have
+// discarded the pages, and after a partial write the log ends in an incomplete record.
+func (db *DB) fail(cause error) error {
+	db.failed = newLSMError(ErrWriteFailed.Code, ErrWriteFailed.Message, cause)
+	return db.failed
+}
+
+func (db *DB) apply(opType byte, key, value []byte) {
+	if opType == recordDelete {
+		db.mem.Delete(key)
+		return
+	}
+	db.mem.Put(key, value)
+}
+
+func (db *DB) applySyncPolicy() error {
 	switch db.opts.SyncMode {
 	case SyncAlways:
-		_ = db.wal.Sync()
+		return db.wal.Sync()
 	case SyncEveryN:
-		ops := db.writeOps.Add(1)
-		if ops%int64(db.opts.SyncEveryNCount) == 0 {
-			_ = db.wal.Sync()
+		if db.writeOps.Add(1)%int64(db.opts.SyncEveryNCount) == 0 {
+			return db.wal.Sync()
 		}
 	case SyncNever:
 		// no-op
 	}
+	return nil
 }
 
 // Get retrieves a key's value.
@@ -286,6 +369,9 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 	}
 	db.mu.RLock()
 	defer db.mu.RUnlock()
+	if db.closed.Load() {
+		return nil, ErrClosed
+	}
 
 	// 1. Memtable
 	if val, found, deleted := db.mem.Get(key); found {
@@ -337,227 +423,195 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 	return nil, ErrNotFound
 }
 
-// NewIterator creates a range iterator [lo, hi).
+// NewIterator creates a range iterator [lo, hi). It copies the matching entries when it is
+// created, so later writes and compactions do not affect it.
 func (db *DB) NewIterator(lo, hi []byte) (Iterator, error) {
 	if db.closed.Load() {
 		return nil, ErrClosed
 	}
 	db.mu.RLock()
 	defer db.mu.RUnlock()
+	if db.closed.Load() {
+		return nil, ErrClosed
+	}
 
-	var sources [][]MemEntry
-	var readers []*SSTableReader
-
-	// Memtable
-	sources = append(sources, db.mem.All())
-
-	// Immutable memtable
+	// Youngest first: memtable, immutable memtable, L0 newest to oldest, L1.
+	sources := [][]MemEntry{db.mem.All()}
 	if db.imm != nil {
 		sources = append(sources, db.imm.All())
 	}
-
-	// L0 (newest to oldest)
-	for i := len(db.l0Tables) - 1; i >= 0; i-- {
-		r := db.l0Tables[i]
-		r.IncRef()
-		readers = append(readers, r)
-		entries, err := r.ReadAllEntries()
-		if err != nil {
-			for _, reader := range readers {
-				_ = reader.DecRef()
-			}
-			return nil, err
-		}
-		sources = append(sources, entries)
+	tables, err := db.tableEntries()
+	if err != nil {
+		return nil, err
 	}
+	sources = append(sources, tables...)
 
-	// L1
-	for _, r := range db.l1Tables {
-		r.IncRef()
-		readers = append(readers, r)
-		entries, err := r.ReadAllEntries()
-		if err != nil {
-			for _, reader := range readers {
-				_ = reader.DecRef()
-			}
-			return nil, err
-		}
-		sources = append(sources, entries)
-	}
-
-	merged := MergeSources(lo, hi, sources)
 	return &SliceIterator{
-		entries: merged,
-		idx:     0,
+		entries: MergeSources(lo, hi, sources),
 		hi:      append([]byte(nil), hi...),
-		readers: readers,
 	}, nil
 }
 
-// freezeAndFlush flushes active memtable to L0 SSTable.
-func (db *DB) freezeAndFlush() error {
-	db.flushMu.Lock()
-	defer db.flushMu.Unlock()
-
-	db.imm = db.mem
-	db.mem = NewMemTable()
-
-	fileID := db.manifest.AllocFileID()
-	sstPath := fmt.Sprintf("%s/%06d.sst", db.dir, fileID)
-	sstFile, err := db.fs.Create(sstPath)
-	if err != nil {
-		return err
-	}
-
-	w := NewSSTableWriter(sstFile, db.opts.BloomBitsPerKey)
-	for _, e := range db.imm.All() {
-		if err := w.Add(e.Key, e.Val, e.Deleted); err != nil {
-			_ = sstFile.Close()
-			return err
-		}
-	}
-	if err := w.Finish(); err != nil {
-		_ = sstFile.Close()
-		return err
-	}
-	if err := sstFile.Sync(); err != nil {
-		_ = sstFile.Close()
-		return err
-	}
-	_ = sstFile.Close()
-
-	r, err := db.openTable(fileID)
-	if err != nil {
-		return err
-	}
-	db.l0Tables = append(db.l0Tables, r)
-	if err := db.manifest.AddSSTable(0, fileID); err != nil {
-		return err
-	}
-
-	// Clear imm and rotate WAL
-	db.imm = nil
-	_ = db.wal.Close()
-	walPath := fmt.Sprintf("%s/CURRENT.wal", db.dir)
-	walFile, err := db.fs.OpenFile(walPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o666)
-	if err != nil {
-		return err
-	}
-	db.walFile = walFile
-	db.wal = NewWALWriter(walFile)
-
-	// Trigger L0 -> L1 compaction if threshold reached (>= 4 tables in L0)
-	if len(db.l0Tables) >= 4 {
-		if err := db.compactL0ToL1(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// compactL0ToL1 compacts all L0 tables into sorted, non-overlapping L1 tables.
-func (db *DB) compactL0ToL1() error {
-	if len(db.l0Tables) == 0 {
-		return nil
-	}
-
+// tableEntries reads every table, youngest first.
+func (db *DB) tableEntries() ([][]MemEntry, error) {
 	var sources [][]MemEntry
 	for i := len(db.l0Tables) - 1; i >= 0; i-- {
 		e, err := db.l0Tables[i].ReadAllEntries()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		sources = append(sources, e)
 	}
 	for _, r := range db.l1Tables {
 		e, err := r.ReadAllEntries()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		sources = append(sources, e)
 	}
+	return sources, nil
+}
 
-	merged := MergeSources(nil, nil, sources)
-
-	// Write new L1 table(s)
-	l1FileID := db.manifest.AllocFileID()
-	l1Path := fmt.Sprintf("%s/%06d.sst", db.dir, l1FileID)
-	l1File, err := db.fs.Create(l1Path)
+// writeTable writes entries to a new table and makes both its contents and its name durable.
+func (db *DB) writeTable(entries []MemEntry) (uint64, *SSTableReader, error) {
+	id, err := db.manifest.AllocFileID()
 	if err != nil {
-		return err
+		return 0, nil, err
 	}
-	w := NewSSTableWriter(l1File, db.opts.BloomBitsPerKey)
-	for _, e := range merged {
+	f, err := db.fs.Create(db.tablePath(id))
+	if err != nil {
+		return 0, nil, err
+	}
+	w := NewSSTableWriter(f, db.opts.BloomBitsPerKey)
+	for _, e := range entries {
 		if err := w.Add(e.Key, e.Val, e.Deleted); err != nil {
-			_ = l1File.Close()
-			return err
+			_ = f.Close()
+			return 0, nil, err
 		}
 	}
 	if err := w.Finish(); err != nil {
-		_ = l1File.Close()
-		return err
+		_ = f.Close()
+		return 0, nil, err
 	}
-	if err := l1File.Sync(); err != nil {
-		_ = l1File.Close()
-		return err
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return 0, nil, err
 	}
-	_ = l1File.Close()
+	if err := f.Close(); err != nil {
+		return 0, nil, err
+	}
+	if err := syncDir(db.fs, db.dir); err != nil {
+		return 0, nil, err
+	}
+	r, err := db.openTable(id)
+	if err != nil {
+		return 0, nil, err
+	}
+	return id, r, nil
+}
 
-	newL1Reader, err := db.openTable(l1FileID)
+// freezeAndFlush flushes the active memtable to an L0 table and empties the log. The caller holds
+// db.mu. On error the DB stops accepting writes, so db.imm stays readable and is never replaced,
+// and the log keeps everything for the next Open.
+func (db *DB) freezeAndFlush() error {
+	// A log that survives the flush only in part would replay old values over the new table.
+	if db.opts.SyncMode != SyncAlways {
+		if err := db.wal.Sync(); err != nil {
+			return err
+		}
+	}
+	db.imm = db.mem
+	db.mem = NewMemTable()
+
+	id, r, err := db.writeTable(db.imm.All())
 	if err != nil {
 		return err
 	}
-
-	// Old tables are released via DecRef
-	oldL0 := db.l0Tables
-	oldL1 := db.l1Tables
-
-	db.l0Tables = nil
-	db.l1Tables = []*SSTableReader{newL1Reader}
-
-	_ = db.manifest.ReplaceLevel(0, nil)
-	_ = db.manifest.ReplaceLevel(1, []uint64{l1FileID})
-
-	for _, r := range oldL0 {
-		_ = r.DecRef()
+	if err := db.manifest.AddSSTable(0, id); err != nil {
+		return err
 	}
-	for _, r := range oldL1 {
-		_ = r.DecRef()
+	db.l0Tables = append(db.l0Tables, r)
+	db.imm = nil
+
+	if err := db.resetWAL(); err != nil {
+		return err
+	}
+
+	// Trigger L0 -> L1 compaction if threshold reached (>= 4 tables in L0)
+	if len(db.l0Tables) >= 4 {
+		return db.compactL0ToL1()
 	}
 	return nil
 }
 
-// Close closes open files and flushes writes.
+// resetWAL empties the log. The truncation needs no sync of its own: the log was durable in full
+// before the flush, so if the old contents come back they replay to the state of the table.
+func (db *DB) resetWAL() error {
+	_ = db.wal.Close()
+	db.wal = nil
+	f, err := db.fs.OpenFile(db.path("CURRENT.wal"), os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_APPEND, 0o666)
+	if err != nil {
+		return err
+	}
+	db.wal = NewWALWriter(f)
+	return nil
+}
+
+// compactL0ToL1 merges every table into one L1 table. The manifest moves from the old set to the
+// new one in a single change; the old files are removed only after it is durable.
+func (db *DB) compactL0ToL1() error {
+	sources, err := db.tableEntries()
+	if err != nil {
+		return err
+	}
+	merged := MergeSources(nil, nil, sources)
+
+	var ids []uint64
+	var l1 []*SSTableReader
+	if len(merged) > 0 {
+		id, r, err := db.writeTable(merged)
+		if err != nil {
+			return err
+		}
+		ids, l1 = []uint64{id}, []*SSTableReader{r}
+	}
+	if err := db.manifest.ReplaceLevels(map[int][]uint64{0: nil, 1: ids}); err != nil {
+		return err
+	}
+	db.l0Tables, db.l1Tables = nil, l1
+
+	for id, r := range db.tableFiles {
+		if len(ids) > 0 && id == ids[0] {
+			continue
+		}
+		_ = r.DecRef()
+		delete(db.tableFiles, id)
+		_ = db.fs.Remove(db.tablePath(id)) // a file left behind is removed by the next Open
+	}
+	return nil
+}
+
+// Close syncs the log and releases the files and the lock. After a failed write it returns that
+// failure, since it cannot vouch for what was not synced.
 func (db *DB) Close() error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
 	if db.closed.Swap(true) {
 		return nil
 	}
-	db.mu.Lock()
-	defer db.mu.Unlock()
 
-	var errs []error
+	errs := []error{db.failed}
 	if db.wal != nil {
-		if err := db.wal.Sync(); err != nil {
-			errs = append(errs, err)
+		if db.failed == nil {
+			errs = append(errs, db.wal.Sync())
 		}
-		if err := db.wal.Close(); err != nil {
-			errs = append(errs, err)
-		}
+		errs = append(errs, db.wal.Close())
 	}
-	for _, r := range db.l0Tables {
-		if err := r.DecRef(); err != nil {
-			errs = append(errs, err)
-		}
+	for _, r := range db.tableFiles {
+		errs = append(errs, r.DecRef())
 	}
-	for _, r := range db.l1Tables {
-		if err := r.DecRef(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if db.lockFile != nil {
-		if err := db.lockFile.Close(); err != nil {
-			errs = append(errs, err)
-		}
+	if db.lock != nil {
+		errs = append(errs, db.lock.Close())
 	}
 	return errors.Join(errs...)
 }

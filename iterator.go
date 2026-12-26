@@ -26,7 +26,6 @@ type SliceIterator struct {
 	idx     int
 	hi      []byte
 	closed  bool
-	readers []*SSTableReader
 }
 
 // Valid returns true if the iterator is positioned at a valid item.
@@ -73,10 +72,6 @@ func (it *SliceIterator) Close() error {
 		return nil
 	}
 	it.closed = true
-	for _, r := range it.readers {
-		_ = r.DecRef()
-	}
-	it.readers = nil
 	it.entries = nil
 	return nil
 }

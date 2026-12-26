@@ -235,10 +235,11 @@ func OpenSSTableReader(f File) (*SSTableReader, error) {
 	metaLen := int64(uMetaLen)
 	entries := int64(uEntries)
 
-	if idxOffset < 0 || idxLen < 0 || idxOffset+idxLen > sz-int64(footerSize) {
+	body := sz - int64(footerSize)
+	if idxOffset > body || idxLen > body-idxOffset {
 		return nil, newLSMError("corrupt_sstable", "invalid index block bounds", nil)
 	}
-	if metaOffset < 0 || metaLen < 0 || metaOffset+metaLen > sz-int64(footerSize) {
+	if metaOffset > body || metaLen > body-metaOffset {
 		return nil, newLSMError("corrupt_sstable", "invalid meta block bounds", nil)
 	}
 
@@ -250,6 +251,13 @@ func OpenSSTableReader(f File) (*SSTableReader, error) {
 	index, err := parseIndex(idxBytes)
 	if err != nil {
 		return nil, err
+	}
+
+	// The index carries no checksum of its own: a block must end before the index starts.
+	for _, ie := range index {
+		if ie.Offset > idxOffset-4 || ie.Length > idxOffset-4-ie.Offset {
+			return nil, newLSMError("corrupt_sstable", "invalid data block bounds", nil)
+		}
 	}
 
 	// Read Meta (Bloom filter)
@@ -374,6 +382,7 @@ func (r *SSTableReader) Get(key []byte) ([]byte, bool, bool, error) {
 					return res, true, deleted, nil
 				}
 			}
+			break
 		}
 	}
 	return nil, false, false, nil

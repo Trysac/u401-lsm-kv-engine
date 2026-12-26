@@ -2,8 +2,10 @@ package lsmkvengine
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 )
 
@@ -13,7 +15,17 @@ type ManifestState struct {
 	Levels     map[int][]uint64 `json:"levels"`
 }
 
-// Manifest manages durable tracking of levels and sstable file numbers.
+func (s ManifestState) clone() ManifestState {
+	levels := make(map[int][]uint64, len(s.Levels))
+	for k, v := range s.Levels {
+		levels[k] = append([]uint64(nil), v...)
+	}
+	return ManifestState{NextFileID: s.NextFileID, Levels: levels}
+}
+
+// Manifest manages durable tracking of levels and sstable file numbers. Every change is written to
+// a new file, synced, renamed over MANIFEST and made durable with a directory sync; the state in
+// memory changes only if all of that succeeded.
 type Manifest struct {
 	mu    sync.Mutex
 	fs    FileSystem
@@ -35,13 +47,23 @@ func OpenManifest(fs FileSystem, dir string) (*Manifest, error) {
 
 	data, err := ReadAll(fs, mPath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			if err := m.save(); err != nil {
-				return nil, err
-			}
-			return m, nil
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, newLSMError("corrupt_manifest", "unable to read manifest", err)
 		}
-		return nil, newLSMError("corrupt_manifest", "unable to read manifest", err)
+		// A database has its manifest before its first table: tables without one mean it was lost.
+		entries, derr := fs.ReadDir(dir)
+		if derr != nil && !errors.Is(derr, os.ErrNotExist) {
+			return nil, derr
+		}
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".sst") {
+				return nil, newLSMError("corrupt_manifest", "manifest is missing but sstables exist", nil)
+			}
+		}
+		if err := m.save(m.state); err != nil {
+			return nil, err
+		}
+		return m, nil
 	}
 
 	if len(data) > 0 {
@@ -55,63 +77,93 @@ func OpenManifest(fs FileSystem, dir string) (*Manifest, error) {
 	return m, nil
 }
 
-func (m *Manifest) save() error {
-	data, err := json.Marshal(m.state)
+func (m *Manifest) save(state ManifestState) error {
+	data, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
 	tmpPath := fmt.Sprintf("%s/MANIFEST.tmp", m.dir)
-	f, err := m.fs.OpenFile(tmpPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o666)
-	if err != nil {
+	if err := writeFileSync(m.fs, tmpPath, data); err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
+	if err := m.fs.Rename(tmpPath, fmt.Sprintf("%s/MANIFEST", m.dir)); err != nil {
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return m.fs.Rename(tmpPath, fmt.Sprintf("%s/MANIFEST", m.dir))
+	return syncDir(m.fs, m.dir)
 }
 
-// AllocFileID atomically reserves the next file ID.
-func (m *Manifest) AllocFileID() uint64 {
+func (m *Manifest) update(change func(*ManifestState)) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	id := m.state.NextFileID
-	m.state.NextFileID++
-	_ = m.save()
-	return id
+	next := m.state.clone()
+	change(&next)
+	if err := m.save(next); err != nil {
+		return err
+	}
+	m.state = next
+	return nil
+}
+
+// AllocFileID durably reserves the next file ID.
+func (m *Manifest) AllocFileID() (uint64, error) {
+	var id uint64
+	err := m.update(func(s *ManifestState) {
+		id = s.NextFileID
+		s.NextFileID++
+	})
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 // AddSSTable adds a table to level.
 func (m *Manifest) AddSSTable(level int, id uint64) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.state.Levels[level] = append(m.state.Levels[level], id)
-	return m.save()
+	return m.update(func(s *ManifestState) { s.Levels[level] = append(s.Levels[level], id) })
 }
 
 // ReplaceLevel replaces tables in a level with new tables.
 func (m *Manifest) ReplaceLevel(level int, newTables []uint64) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.state.Levels[level] = append([]uint64(nil), newTables...)
-	return m.save()
+	return m.ReplaceLevels(map[int][]uint64{level: newTables})
+}
+
+// ReplaceLevels replaces the tables of every level present in levels in one atomic change.
+func (m *Manifest) ReplaceLevels(levels map[int][]uint64) error {
+	return m.update(func(s *ManifestState) {
+		for level, tables := range levels {
+			s.Levels[level] = append([]uint64(nil), tables...)
+		}
+	})
 }
 
 // GetLevels returns a clone of current levels.
 func (m *Manifest) GetLevels() map[int][]uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	res := make(map[int][]uint64)
-	for k, v := range m.state.Levels {
-		res[k] = append([]uint64(nil), v...)
+	return m.state.clone().Levels
+}
+
+func (m *Manifest) nextFileID() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.state.NextFileID
+}
+
+// writeFileSync creates path with data and syncs its contents (not its directory entry).
+func writeFileSync(fs FileSystem, path string, data []byte) error {
+	f, err := fs.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o666)
+	if err != nil {
+		return err
 	}
-	return res
+	if len(data) > 0 {
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }

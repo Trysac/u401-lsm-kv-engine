@@ -540,8 +540,8 @@ func TestManifestSaveAndLevels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id1 := m.AllocFileID()
-	id2 := m.AllocFileID()
+	id1, _ := m.AllocFileID()
+	id2, _ := m.AllocFileID()
 	if id2 != id1+1 {
 		t.Fatalf("expected consecutive IDs")
 	}

@@ -14,6 +14,11 @@ var (
 	ErrClosed          = &LSMError{Code: "closed", Message: "database is closed"}
 	ErrKeyTooLarge     = &LSMError{Code: "key_too_large", Message: "key exceeds maximum allowed size"}
 	ErrValTooLarge     = &LSMError{Code: "val_too_large", Message: "value exceeds maximum allowed size"}
+	ErrBatchTooLarge   = &LSMError{Code: "batch_too_large", Message: "batch exceeds maximum allowed size"}
+	// ErrWriteFailed reports that a write to storage failed. The DB refuses every later write until
+	// it is closed and reopened; the failed operation may or may not be found then.
+	ErrWriteFailed = &LSMError{Code: "write_failed", Message: "a write to storage failed; reopen the database"}
+	ErrLocked      = &LSMError{Code: "locked", Message: "database is already open"}
 )
 
 // LSMError represents a typed error originating from the LSM engine.
