@@ -152,6 +152,7 @@ func TestLegacyManifestIsValidatedStrictly(t *testing.T) {
 		`{"next_file_id":99,"levels":{"0":[1,1]}}`,
 		`{"next_file_id":99,"levels":{"0":[1],"1":[1]}}`,
 		`{"next_file_id":99,"levels":{"0":[0]}}`,
+		`{"next_file_id":99,"levels":{"1":[1,2]}}`,
 		`{"next_file_id":0,"levels":null}`,
 		`{"next_file_id":99}`,
 		`{"next_file_id":99,"levels":{},"extra":1}`,

@@ -88,6 +88,10 @@ func decodeManifest(data []byte) (state ManifestState, legacy bool, err error) {
 	if !bytes.Equal(canonical, body) || (legacy && state.WALCreated) {
 		return state, legacy, errors.New("unexpected fields or encoding")
 	}
+	if legacy && len(state.Levels[1]) > 1 {
+		// Compaction always left one table there; one damaged bit turns level 0 into this.
+		return state, legacy, errors.New("more than one table in level 1")
+	}
 	return state, legacy, state.validate()
 }
 
